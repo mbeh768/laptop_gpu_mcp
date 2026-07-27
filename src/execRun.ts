@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { config } from "./config.js";
+import path from "node:path";
 
 export interface RunResult {
   stdout: string;
@@ -19,7 +19,7 @@ export function runForeground(
 ): Promise<RunResult> {
   return new Promise((resolve) => {
     const child = spawn(pythonBin, [scriptPath, ...args], {
-      cwd: config.scriptsBaseDir,
+      cwd: path.dirname(scriptPath),
       stdio: ["ignore", "pipe", "pipe"],
     });
 

@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { config } from "./config.js";
+import { deleteInlineScript } from "./paths.js";
 
 export type JobStatus = "running" | "exited" | "error";
 
@@ -34,10 +36,11 @@ export function startJob(
   scriptPath: string,
   scriptRel: string,
   env: string,
-  args: string[]
+  args: string[],
+  cleanupInlineScript?: boolean
 ): Job {
   const child = spawn(pythonBin, [scriptPath, ...args], {
-    cwd: config.scriptsBaseDir,
+    cwd: path.dirname(scriptPath),
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -69,11 +72,13 @@ export function startJob(
     job.exitCode = code;
     job.signal = signal;
     job.finishedAt = new Date().toISOString();
+    if (cleanupInlineScript) deleteInlineScript(scriptPath);
   });
   child.on("error", (err) => {
     job.status = "error";
     job.stderr = appendCapped(job.stderr, `\n[spawn error] ${err.message}`);
     job.finishedAt = new Date().toISOString();
+    if (cleanupInlineScript) deleteInlineScript(scriptPath);
   });
   child.unref();
 

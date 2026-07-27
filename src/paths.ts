@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { config } from "./config.js";
 
@@ -71,12 +72,59 @@ export function resolveDataPath(relativePath: string): string {
   return resolved;
 }
 
-export function resolveScriptPath(relativePath: string): string {
-  const resolved = resolveDataPath(relativePath);
-  if (!resolved.endsWith(".py")) {
-    throw new PathSecurityError("Only .py files may be executed.");
+/**
+ * Resolves a script path for execution. Unlike resolveDataPath, this places
+ * no boundary restriction on where the file lives — run_python is meant to
+ * run anything on the box, not just files under the configured roots.
+ * Absolute paths are used as-is; relative paths first try the named extra
+ * roots (for convenience, e.g. "laptop_gpu_share/foo.py"), then fall back to
+ * resolving against scriptsBaseDir, then against the current working
+ * directory of the server process.
+ */
+export function resolveScriptPath(relativeOrAbsolute: string): string {
+  if (path.isAbsolute(relativeOrAbsolute)) {
+    if (!fs.existsSync(relativeOrAbsolute)) {
+      throw new PathSecurityError(`File not found: ${relativeOrAbsolute}`);
+    }
+    return relativeOrAbsolute;
   }
-  return resolved;
+
+  const namedRoot = getScriptRoots().find(
+    (root) => root.name && (relativeOrAbsolute === root.name || relativeOrAbsolute.startsWith(root.name + "/"))
+  );
+  if (namedRoot) {
+    const rest = relativeOrAbsolute === namedRoot.name ? "" : relativeOrAbsolute.slice(namedRoot.name.length + 1);
+    const resolved = path.resolve(namedRoot.dir, rest);
+    if (fs.existsSync(resolved)) return resolved;
+  }
+
+  const viaScriptsBase = path.resolve(config.scriptsBaseDir, relativeOrAbsolute);
+  if (fs.existsSync(viaScriptsBase)) return viaScriptsBase;
+
+  const viaCwd = path.resolve(relativeOrAbsolute);
+  if (fs.existsSync(viaCwd)) return viaCwd;
+
+  throw new PathSecurityError(`File not found: ${relativeOrAbsolute}`);
+}
+
+/**
+ * Writes inline Python code to a fresh temp file so it can be run the same
+ * way as a script on disk. Caller is responsible for deleting it afterward
+ * (see deleteInlineScript).
+ */
+export function writeInlineScript(code: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-inline-"));
+  const file = path.join(dir, "snippet.py");
+  fs.writeFileSync(file, code);
+  return file;
+}
+
+export function deleteInlineScript(scriptPath: string): void {
+  try {
+    fs.rmSync(path.dirname(scriptPath), { recursive: true, force: true });
+  } catch {
+    // best-effort cleanup only
+  }
 }
 
 /**

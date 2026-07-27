@@ -4,11 +4,13 @@ import { config } from "./config.js";
 import {
   cleanupDeadSymlinks,
   createSymlink,
+  deleteInlineScript,
   listCondaEnvs,
   listPythonScripts,
   removeSymlink,
   resolveCondaPython,
   resolveScriptPath,
+  writeInlineScript,
   PathSecurityError,
 } from "./paths.js";
 import { runForeground } from "./execRun.js";
@@ -55,33 +57,53 @@ export function createServer(): McpServer {
   server.registerTool(
     "run_python",
     {
-      title: "Run a Python script",
+      title: "Run Python code",
       description:
-        "Executes a Python script from the configured scripts base directory using any conda environment " +
-        `found under ${config.condaBaseDir}/envs (currently: ${listCondaEnvs().join(", ") || "none found"}). ` +
-        "Runs in the foreground by default and returns stdout/stderr once it finishes. Set background=true " +
-        "for long-running jobs (training/inference) to get a job_id back immediately, then poll it with job_status.",
+        "Runs Python using any conda environment found under " +
+        `${config.condaBaseDir}/envs (currently: ${listCondaEnvs().join(", ") || "none found"}). ` +
+        "Pass either `script` (a path — absolute, or relative to the scripts base directory/an extra root/cwd; " +
+        "runs anywhere on the box, not just under a configured root) or `code` (inline Python, written to a " +
+        "temp file and run the same way). Exactly one of the two is required. Runs in the foreground by " +
+        "default and returns stdout/stderr once it finishes. Set background=true for long-running jobs " +
+        "(training/inference) to get a job_id back immediately, then poll it with job_status.",
       inputSchema: {
         script: z
           .string()
+          .optional()
           .describe(
-            'Path to the script. Relative to the scripts base directory by default, e.g. "train.py" or "sub/infer.py". ' +
-              "For an additional root, prefix with its name as returned by list_scripts, e.g. " +
-              '"laptop_gpu_share/otda-exp/experiments/run_experiment_2.py".'
+            'Path to a script to run: absolute (e.g. "/home/user/scratch/probe.py"), or relative to the ' +
+              'scripts base directory, an extra root (prefix with its name, e.g. "laptop_gpu_share/otda-exp/run.py"), ' +
+              "or the server's cwd. Omit if passing `code` instead."
           ),
+        code: z
+          .string()
+          .optional()
+          .describe("Inline Python source to run directly, instead of a script on disk. Omit if passing `script` instead."),
         env: z.string().describe(`Conda environment name to run under. One of: ${listCondaEnvs().join(", ") || "none found"}.`),
         args: z.array(z.string()).optional().describe("Optional CLI arguments passed to the script."),
         background: z.boolean().optional().describe("If true, runs the script in the background and returns a job_id immediately instead of blocking."),
         timeoutMs: z.number().optional().describe("Foreground-only: kill the process after this many milliseconds (default 300000)."),
       },
     },
-    async ({ script, env, args, background, timeoutMs }) => {
+    async ({ script, code, env, args, background, timeoutMs }) => {
+      let scriptPath: string | undefined;
+      let isInline = false;
       try {
-        const scriptPath = resolveScriptPath(script);
+        if ((script && code) || (!script && !code)) {
+          return { content: [{ type: "text", text: "Error: pass exactly one of `script` or `code`." }], isError: true };
+        }
+
+        if (code) {
+          scriptPath = writeInlineScript(code);
+          isInline = true;
+        } else {
+          scriptPath = resolveScriptPath(script!);
+        }
         const pythonBin = resolveCondaPython(env);
+        const label = script ?? "<inline>";
 
         if (background) {
-          const job = startJob(pythonBin, scriptPath, script, env, args ?? []);
+          const job = startJob(pythonBin, scriptPath, label, env, args ?? [], isInline);
           return {
             content: [
               {
@@ -93,6 +115,7 @@ export function createServer(): McpServer {
         }
 
         const result = await runForeground(pythonBin, scriptPath, args ?? [], timeoutMs ?? 300_000);
+        if (isInline) deleteInlineScript(scriptPath);
         const parts = [
           `exit code: ${result.exitCode}${result.timedOut ? " (timed out, killed)" : ""}`,
           `--- stdout ---\n${result.stdout || "(empty)"}`,
@@ -103,6 +126,7 @@ export function createServer(): McpServer {
           isError: result.exitCode !== 0,
         };
       } catch (err) {
+        if (isInline && scriptPath) deleteInlineScript(scriptPath);
         const message = err instanceof PathSecurityError ? err.message : String(err);
         return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
       }
